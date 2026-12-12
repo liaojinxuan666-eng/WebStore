@@ -1,0 +1,55 @@
+name: WebStore
+options:
+  bundleIdPrefix: com.webstore
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.4"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    CODE_SIGNING_ALLOWED: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  WebStore:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        INFOPLIST_FILE: Sources/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.webstore.app
+        PRODUCT_NAME: WebStore
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: WebStore
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen:
+          UIColorName: ""
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.webstore.url
+            CFBundleURLSchemes:
+              - webstore
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: "WebStore 需要启动本地 HTTP 服务来运行已安装的本地 Web/WASM 应用并安装桌面图标。"
+        NSFaceIDUsageDescription: "WebStore 中的本地应用请求使用面容 ID 进行身份验证。"
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
