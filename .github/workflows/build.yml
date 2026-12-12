@@ -1,4 +1,4 @@
-name: Build WebStore IPA
+name: Build WebStore + DemoUIKitApp IPAs
 
 on:
   push:
@@ -15,10 +15,10 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode Project
+      - name: Generate WebStore Xcode Project
         run: xcodegen generate
 
-      - name: Build Unsigned Release App
+      - name: Build Unsigned WebStore.ipa
         run: |
           xcodebuild \
             -project WebStore.xcodeproj \
@@ -28,18 +28,42 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
-
-      - name: Package IPA
-        run: |
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/WebStore.app Payload/
           zip -r WebStore.ipa Payload
+          rm -rf Payload
 
-      - name: Upload WebStore.ipa Artifact
+      - name: Build Real ARM64 Test IPA (DemoUIKitApp.ipa)
+        run: |
+          cd DemoUIKitApp
+          xcodegen generate
+          xcodebuild \
+            -project DemoUIKitApp.xcodeproj \
+            -scheme DemoUIKitApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/DemoUIKitApp.app Payload/
+          zip -r ../DemoUIKitApp.ipa Payload
+          rm -rf Payload
+
+      - name: Upload WebStore.ipa
         uses: actions/upload-artifact@v4
         with:
           name: WebStore-IPA
           path: WebStore.ipa
+
+      - name: Upload DemoUIKitApp.ipa (Test IPA to import into WebStore)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DemoUIKitApp-Test-IPA
+          path: DemoUIKitApp.ipa
