@@ -4,7 +4,7 @@ import SwiftUI
 public struct WebStoreApp: App {
     @StateObject private var storeManager = AppStoreManager()
     @StateObject private var server = LocalHTTPServer.shared
-    @State private var activeApp: WebAppManifest?
+    @State private var activeSession: IPARuntimeSession?
 
     public init() {}
 
@@ -13,37 +13,48 @@ public struct WebStoreApp: App {
             HomeView(
                 storeManager: storeManager,
                 server: server,
-                activeApp: $activeApp
+                activeSession: $activeSession
             )
             .onAppear {
-                server.configure(storeManager: storeManager)
                 server.startIfNeeded()
             }
             .onOpenURL { url in
-                handleIncomingURL(url)
+                handleURL(url)
             }
-            .fullScreenCover(item: $activeApp) { app in
-                WebAppRunnerView(
-                    manifest: app,
-                    storeManager: storeManager,
-                    server: server,
-                    onClose: { activeApp = nil }
-                )
+            .fullScreenCover(isPresented: Binding(
+                get: { activeSession != nil },
+                set: { if !$0 { activeSession?.teardown(); activeSession = nil } }
+            )) {
+                if let session = activeSession {
+                    IPARunnerView(session: session) {
+                        session.teardown()
+                        activeSession = nil
+                    }
+                }
             }
         }
     }
 
-    private func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "webstore" else { return }
-        server.configure(storeManager: storeManager)
+    private func handleURL(_ url: URL) {
         server.startIfNeeded()
-        storeManager.loadApps()
-
-        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        if let idStr = components?.queryItems?.first(where: { $0.name == "id" })?.value,
-           let uuid = UUID(uuidString: idStr),
-           let target = storeManager.apps.first(where: { $0.id == uuid }) {
-            activeApp = target
+        if url.scheme?.lowercased() == "webstore" {
+            storeManager.loadApps()
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            if let idStr = comps?.queryItems?.first(where: { $0.name == "id" })?.value,
+               let uuid = UUID(uuidString: idStr),
+               let app = storeManager.apps.first(where: { $0.id == uuid }),
+               let bundle = storeManager.loadGuestBundle(for: uuid) {
+                activeSession = IPARuntimeSession(appID: uuid, manifest: app, bundle: bundle, server: server)
+            }
+            return
+        }
+        if url.isFileURL {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            if let app = try? storeManager.installIPA(from: url),
+               let bundle = storeManager.loadGuestBundle(for: app.id) {
+                activeSession = IPARuntimeSession(appID: app.id, manifest: app, bundle: bundle, server: server)
+            }
         }
     }
 }

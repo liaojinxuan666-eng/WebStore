@@ -1,258 +1,151 @@
 import Foundation
 import Network
+import UIKit
 
-/// Lightweight pure-Swift HTTP/1.1 server powered by Network.framework.
-/// - Serves local app static files under /apps/<uuid>/* with COOP + COEP headers
-///   to unlock SharedArrayBuffer, WASM SIMD/Threads, and full WebKit JIT.
-/// - Serves Apple Web Clip profiles under /install/<uuid>.mobileconfig.
 @MainActor
 public final class LocalHTTPServer: ObservableObject {
     public static let shared = LocalHTTPServer()
 
-    @Published public private(set) var isRunning: Bool = false
+    @Published public private(set) var isRunning = false
     @Published public private(set) var port: UInt16 = 18492
 
     private var listener: NWListener?
-    private let queue = DispatchQueue(label: "com.webstore.httpserver", qos: .userInitiated)
-    private weak var storeManager: AppStoreManager?
+    private let listenerQueue = DispatchQueue(label: "com.webstore.http.listener", qos: .userInitiated)
+    private let workerQueue = DispatchQueue(label: "com.webstore.http.workers", qos: .userInitiated, attributes: .concurrent)
+    private nonisolated let appsRootDirectory: URL
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 
-    private init() {}
-
-    public func configure(storeManager: AppStoreManager) {
-        self.storeManager = storeManager
+    private init() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        self.appsRootDirectory = docs.appendingPathComponent("WebApps", isDirectory: true)
     }
+
+    public var portString: String { String(port) }
 
     public func startIfNeeded() {
         if isRunning, listener != nil { return }
         start(preferredPort: 18492)
     }
 
+    public func keepAliveForProfileDownload() {
+        if bgTaskID != .invalid { UIApplication.shared.endBackgroundTask(bgTaskID) }
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "WebStoreProfile") { [weak self] in
+            Task { @MainActor in
+                if let id = self?.bgTaskID, id != .invalid {
+                    UIApplication.shared.endBackgroundTask(id)
+                    self?.bgTaskID = .invalid
+                }
+            }
+        }
+    }
+
     private func start(preferredPort: UInt16) {
-        stop()
+        listener?.cancel()
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
             let nwPort = NWEndpoint.Port(rawValue: preferredPort) ?? .any
             let newListener = try NWListener(using: params, on: nwPort)
-
             newListener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in
                     guard let self else { return }
-                    switch state {
-                    case .ready:
-                        if let actualPort = newListener.port?.rawValue {
-                            self.port = actualPort
-                        }
+                    if case .ready = state {
+                        if let p = newListener.port?.rawValue { self.port = p }
                         self.isRunning = true
-                    case .failed:
+                    } else if case .failed = state {
                         self.isRunning = false
-                        if preferredPort != 0 {
-                            self.start(preferredPort: 0)
-                        }
-                    case .cancelled:
-                        self.isRunning = false
-                    default:
-                        break
+                        if preferredPort != 0 { self.start(preferredPort: 0) }
                     }
                 }
             }
-
-            newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleConnection(connection)
+            newListener.newConnectionHandler = { [weak self] conn in
+                self?.handleConnection(conn)
             }
-
-            self.listener = newListener
-            newListener.start(queue: queue)
+            listener = newListener
+            newListener.start(queue: listenerQueue)
         } catch {
-            if preferredPort != 0 {
-                start(preferredPort: 0)
-            }
+            if preferredPort != 0 { start(preferredPort: 0) }
         }
-    }
-
-    public func stop() {
-        listener?.cancel()
-        listener = nil
-        isRunning = false
-    }
-
-    public func appEntryURL(for manifest: WebAppManifest) -> URL {
-        if let remote = manifest.remoteURL, !remote.isEmpty, let url = URL(string: remote) {
-            return url
-        }
-        let cleanEntry = manifest.entry.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return URL(string: "http://127.0.0.1:\(port)/apps/\(manifest.id.uuidString)/\(cleanEntry)")!
     }
 
     public func installProfileURL(for manifest: WebAppManifest) -> URL {
-        URL(string: "http://127.0.0.1:\(port)/install/\(manifest.id.uuidString).mobileconfig")!
+        URL(string: "http://127.0.0.1:\(portString)/install/\(manifest.id.uuidString).mobileconfig")!
     }
 
-    // MARK: - Connection Handling
-
-    private nonisolated func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: queue)
-        receiveRequest(on: connection, buffer: Data())
-    }
-
-    private nonisolated func receiveRequest(on connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self else {
-                connection.cancel()
-                return
-            }
-            var accumulated = buffer
-            if let data { accumulated.append(data) }
-
-            let headerDelimiter = Data("\r\n\r\n".utf8)
-            if let range = accumulated.range(of: headerDelimiter) {
-                let headerData = accumulated[..<range.lowerBound]
-                let requestString = String(data: headerData, encoding: .utf8) ?? ""
-                Task { @MainActor in
-                    let response = self.route(requestHeader: requestString)
-                    self.send(response, on: connection)
-                }
-            } else if isComplete || error != nil || accumulated.count > 1_048_576 {
-                connection.cancel()
-            } else {
-                self.receiveRequest(on: connection, buffer: accumulated)
+    private nonisolated func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: workerQueue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self, let data else { conn.cancel(); return }
+            let headerStr = String(data: data, encoding: .utf8) ?? ""
+            self.workerQueue.async {
+                let resp = self.routeBackground(headerStr)
+                conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
             }
         }
     }
 
-    private nonisolated func send(_ responseData: Data, on connection: NWConnection) {
-        connection.send(content: responseData, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
-    }
-
-    // MARK: - Routing
-
-    private func route(requestHeader: String) -> Data {
-        let lines = requestHeader.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else {
-            return httpResponse(status: "400 Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8), isolateHeaders: false)
-        }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else {
-            return httpResponse(status: "400 Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8), isolateHeaders: false)
-        }
-
+    private nonisolated func routeBackground(_ requestHeader: String) -> Data {
+        let firstLine = requestHeader.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { return httpResp("400 Bad Request", "text/plain", Data(), isolate: false) }
         let rawTarget = String(parts[1])
-        let pathOnly = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
-        let decodedPath = pathOnly.removingPercentEncoding ?? pathOnly
+        let path = (rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget).removingPercentEncoding ?? rawTarget
 
-        if decodedPath == "/api/ping" {
-            let payload = #"{"status":"ok","server":"WebStore","jit":"webkit-enabled","coop_coep":true}"#
-            return httpResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: Data(payload.utf8), isolateHeaders: true)
+        // 1. Built-in IPA WASM Runtime endpoints (COOP + COEP enabled!)
+        if path == "/ipa-runtime/index.html" {
+            return httpResp("200 OK", "text/html; charset=utf-8", Data(AArch64WasmRuntimeJS.hostHTML.utf8), isolate: true)
+        }
+        if path == "/ipa-runtime/worker.js" {
+            return httpResp("200 OK", "application/javascript; charset=utf-8", Data(AArch64WasmRuntimeJS.workerJS.utf8), isolate: true)
         }
 
-        // Route 1: /install/<uuid>.mobileconfig
-        if decodedPath.hasPrefix("/install/") && decodedPath.hasSuffix(".mobileconfig") {
-            let fileName = String(decodedPath.dropFirst("/install/".count))
-            let idStr = String(fileName.dropLast(".mobileconfig".count))
-            if let uuid = UUID(uuidString: idStr),
-               let manager = storeManager,
-               let manifest = manager.apps.first(where: { $0.id == uuid }) {
-                let iconData = manager.iconData(for: manifest.id)
-                let profile = MobileConfigBuilder.buildProfile(for: manifest, iconPNGData: iconData)
-                let extra = [
-                    "Content-Disposition: attachment; filename=\"\(manifest.id.uuidString).mobileconfig\"",
-                    "Cache-Control: no-store"
-                ]
-                return httpResponse(
-                    status: "200 OK",
-                    contentType: "application/x-apple-aspen-config",
-                    body: profile,
-                    isolateHeaders: false,
-                    extraHeaders: extra
-                )
-            }
-            return httpResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Profile Not Found".utf8), isolateHeaders: false)
-        }
-
-        // Route 2: /apps/<uuid>/<relativePath>
-        if decodedPath.hasPrefix("/apps/") {
-            let rest = String(decodedPath.dropFirst("/apps/".count))
-            let segments = rest.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-            guard let idSegment = segments.first,
-                  let uuid = UUID(uuidString: String(idSegment)),
-                  let manager = storeManager else {
-                return httpResponse(status: "404 Not Found", contentType: "text/plain", body: Data("App Not Found".utf8), isolateHeaders: true)
-            }
-
-            let wwwDir = manager.wwwDirectory(for: uuid).standardizedFileURL
-            var relPath = segments.count > 1 ? String(segments[1]) : ""
-            if relPath.isEmpty || relPath.hasSuffix("/") {
-                relPath += "index.html"
-            }
-
-            let targetFile = wwwDir.appendingPathComponent(relPath).standardizedFileURL
-            guard targetFile.path == wwwDir.path || targetFile.path.hasPrefix(wwwDir.path + "/") else {
-                return httpResponse(status: "403 Forbidden", contentType: "text/plain", body: Data("Forbidden".utf8), isolateHeaders: true)
-            }
-
-            var isDir: ObjCBool = false
-            var resolvedFile = targetFile
-            if FileManager.default.fileExists(atPath: resolvedFile.path, isDirectory: &isDir), isDir.boolValue {
-                resolvedFile = resolvedFile.appendingPathComponent("index.html")
-            }
-
-            if let data = try? Data(contentsOf: resolvedFile) {
-                let mime = mimeType(for: resolvedFile.pathExtension.lowercased())
-                return httpResponse(status: "200 OK", contentType: mime, body: data, isolateHeaders: true)
+        // 2. Guest IPA image & metadata: /ipa/<uuid>/bundle.json & /ipa/<uuid>/image.bin
+        if path.hasPrefix("/ipa/") {
+            let comps = path.dropFirst("/ipa/".count).split(separator: "/", maxSplits: 1)
+            if comps.count == 2, let uuid = UUID(uuidString: String(comps[0])) {
+                let fileName = String(comps[1])
+                let fileURL = appsRootDirectory.appendingPathComponent(uuid.uuidString).appendingPathComponent(fileName)
+                if let data = try? Data(contentsOf: fileURL) {
+                    let mime = fileName.hasSuffix(".json") ? "application/json" : "application/octet-stream"
+                    return httpResp("200 OK", mime, data, isolate: true)
+                }
             }
         }
 
-        return httpResponse(status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("404 Not Found".utf8), isolateHeaders: true)
+        // 3. Desktop Web Clip profile: /install/<uuid>.mobileconfig
+        if path.hasPrefix("/install/") && path.hasSuffix(".mobileconfig") {
+            let idStr = String(path.dropFirst("/install/".count).dropLast(".mobileconfig".count))
+            if let uuid = UUID(uuidString: idStr) {
+                let dir = appsRootDirectory.appendingPathComponent(uuid.uuidString)
+                if let mData = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
+                   let manifest = try? JSONDecoder().decode(WebAppManifest.self, from: mData) {
+                    let iconData = try? Data(contentsOf: dir.appendingPathComponent("icon.png"))
+                    let profile = MobileConfigBuilder.buildProfile(for: manifest, iconPNGData: iconData)
+                    return httpResp("200 OK", "application/x-apple-aspen-config", profile, isolate: false,
+                                    extra: ["Content-Disposition: attachment; filename=\"\(uuid.uuidString).mobileconfig\""])
+                }
+            }
+        }
+
+        return httpResp("404 Not Found", "text/plain", Data("Not Found".utf8), isolate: true)
     }
 
-    private func httpResponse(
-        status: String,
-        contentType: String,
-        body: Data,
-        isolateHeaders: Bool,
-        extraHeaders: [String] = []
-    ) -> Data {
-        var headers = [
+    private nonisolated func httpResp(_ status: String, _ contentType: String, _ body: Data, isolate: Bool, extra: [String] = []) -> Data {
+        var h = [
             "HTTP/1.1 \(status)",
             "Content-Type: \(contentType)",
             "Content-Length: \(body.count)",
             "Connection: close",
             "Cache-Control: no-store"
         ]
-        if isolateHeaders {
-            headers.append("Cross-Origin-Opener-Policy: same-origin")
-            headers.append("Cross-Origin-Embedder-Policy: require-corp")
-            headers.append("Cross-Origin-Resource-Policy: same-origin")
+        if isolate {
+            h.append("Cross-Origin-Opener-Policy: same-origin")
+            h.append("Cross-Origin-Embedder-Policy: require-corp")
+            h.append("Cross-Origin-Resource-Policy: same-origin")
         }
-        headers.append(contentsOf: extraHeaders)
-
-        var data = Data((headers.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        data.append(body)
-        return data
-    }
-
-    private func mimeType(for ext: String) -> String {
-        switch ext {
-        case "html", "htm": return "text/html; charset=utf-8"
-        case "js", "mjs": return "application/javascript; charset=utf-8"
-        case "css": return "text/css; charset=utf-8"
-        case "json": return "application/json; charset=utf-8"
-        case "wasm": return "application/wasm"
-        case "svg": return "image/svg+xml"
-        case "png": return "image/png"
-        case "jpg", "jpeg": return "image/jpeg"
-        case "webp": return "image/webp"
-        case "gif": return "image/gif"
-        case "ico": return "image/x-icon"
-        case "mp3": return "audio/mpeg"
-        case "wav": return "audio/wav"
-        case "mp4": return "video/mp4"
-        case "woff2": return "font/woff2"
-        case "ttf": return "font/ttf"
-        case "txt", "md": return "text/plain; charset=utf-8"
-        default: return "application/octet-stream"
-        }
+        h.append(contentsOf: extra)
+        var d = Data((h.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        d.append(body)
+        return d
     }
 }

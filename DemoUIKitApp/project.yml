@@ -1,0 +1,20 @@
+name: DemoUIKitApp
+options:
+  bundleIdPrefix: com.webstore.demo
+  deploymentTarget:
+    iOS: "16.0"
+
+targets:
+  DemoUIKitApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        INFOPLIST_FILE: Sources/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.webstore.demo.uikit
+        PRODUCT_NAME: DemoUIKitApp
+        CLANG_ENABLE_OBJC_ARC: YES
+        OTHER_CFLAGS:
+          - -fno-objc-msgsend-selector-stubs

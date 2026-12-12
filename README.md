@@ -1,26 +1,10 @@
-# WebStore (iOS)
+# WebStore IPA Runtime (Phase 1)
 
-单宿主、无限桌面图标、自带 WebKit WASM JIT 与真实 UIKit/SwiftUI 原生能力的 iOS 本地应用运行时。
+直接导入解密后的 **ARM64 `.ipa`**，在本地通过 **Mach-O 解析 + `SharedArrayBuffer` Worker AArch64→WASM 执行 + 同步 `Atomics.wait` ObjC/UIKit 双向桥接**，实现无需重签、无需 `dlopen`、自带 WebKit WASM JIT 的真实 UIKit 运行时与无限桌面 Web Clip。
 
-## 核心架构
+## 架构组件
 
-1. **无限桌面 Web Clip（`.mobileconfig`）**：每个本地应用一键生成独立桌面图标，点击通过 `webstore://open?id=<uuid>` 拉起宿主并自动启动本地服务，彻底绕过免费 Apple ID 3-App 签名限制。
-2. **本地 HTTP 运行时 + COOP/COEP**：基于 Apple `Network.framework` (`NWListener`)，自动为 `/apps/<uuid>/*` 注入 `Cross-Origin-Opener-Policy: same-origin` 与 `Cross-Origin-Embedder-Policy: require-corp`，直接解锁 `SharedArrayBuffer`、WASM 多线程与苹果原生 WebKit JIT。
-3. **完整原生 UIKit + SwiftUI 桥接（`window.WebStore`）**：
-   - `WebStore.uikit.*`：`alert`、`actionSheet`、`share`、`haptic`、`pickFile`、`pickPhoto`、`biometrics`、`openSafari`、`clipboardSet/Get`、`deviceInfo`。
-   - `WebStore.swiftui.*`：`render(tree)`（Pure Native 模式 100% 渲染真 SwiftUI 界面）与 `presentSheet(tree)`（Hybrid 模式弹出真 SwiftUI 原生表单），事件实时回传 JS。
-   - `WebStore.fs.*`：每应用独立沙盒文件读写。
-   - `WebStore.net.fetch(url, opts)`：基于 `URLSession` 的无 CORS 限制原生网络请求。
-4. **零第三方依赖**：内置基于 Apple `Compression` 框架的纯 Swift ZIP 解压器，支持导入 `.zip`、单文件 HTML/JS 或在线网址套壳。
-
-## 构建方式
-
-### 本地 Xcode
-```bash
-brew install xcodegen
-xcodegen generate
-open WebStore.xcodeproj
-```
-
-### GitHub Actions 自动出 IPA
-直接推送到 GitHub 仓库，`.github/workflows/build.yml` 会自动生成未签名 `WebStore.ipa`，可用 AltStore / SideStore / TrollStore 安装。
+- `Sources/IPARuntime/MachOParser.swift`：支持 Fat/ARM64 Mach-O 解析、`LC_DYLD_CHAINED_FIXUPS`（rebase + bind 解码）、`__stubs` 符号表、`__cfstring`、`__objc_selrefs` 与 `__objc_classlist`（兼容传统与相对方法表）。
+- `Sources/IPARuntime/AArch64WasmRuntimeJS.swift`：运行在 `COOP/COEP` 隔离的 `SharedArrayBuffer` Web Worker 中，支持 ARM64 指令执行与 WASM JIT 加速，并在触发外部符号时通过 `Atomics.wait` 同步阻塞等待宿主 UIKit 返回。
+- `Sources/IPARuntime/ObjCTrampoline.h/.m`：基于 `NSInvocation` + `NSMethodSignature` 的通用 `objc_msgSend` 转发器（支持对象、`SEL`、整数、`double`/`CGFloat`、`CGRect`/`CGSize`/`CGPoint`）及 `objc_allocateClassPair` 动态子类注册与反向回调。
+- `DemoUIKitApp/`：真实编译的 ARM64 Objective-C + UIKit 测试 `.ipa`，推送到 GitHub 后 Actions 会自动产出 `WebStore.ipa` 与 `DemoUIKitApp.ipa`。

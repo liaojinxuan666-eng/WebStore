@@ -1,156 +1,157 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct HomeView: View {
     @ObservedObject public var storeManager: AppStoreManager
     @ObservedObject public var server: LocalHTTPServer
-    @Binding public var activeApp: WebAppManifest?
+    @Binding public var activeSession: IPARuntimeSession?
 
-    @State private var showingImport = false
+    @State private var showingImporter = false
     @State private var installGuideApp: WebAppManifest?
-
-    private let columns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
-    ]
+    @State private var errorMessage: String?
 
     public init(
         storeManager: AppStoreManager,
         server: LocalHTTPServer,
-        activeApp: Binding<WebAppManifest?>
+        activeSession: Binding<IPARuntimeSession?>
     ) {
         self.storeManager = storeManager
         self.server = server
-        self._activeApp = activeApp
+        self._activeSession = activeSession
     }
 
     public var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    statusBanner
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        Circle()
+                            .fill(server.isRunning ? Color.green : Color.orange)
+                            .frame(width: 10, height: 10)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("IPA WASM 运行时就绪 (127.0.0.1:\(server.portString))")
+                                .font(.subheadline.weight(.semibold))
+                            Text("ARM64 → WASM JIT · SharedArrayBuffer Worker · 真 ObjC/UIKit 桥接")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
 
-                    LazyVGrid(columns: columns, spacing: 14) {
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage).foregroundStyle(.red).font(.caption)
+                    }
+                }
+
+                Section("已安装的 .ipa 应用") {
+                    if storeManager.apps.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "square.and.arrow.down.on.square")
+                                .font(.largeTitle)
+                                .foregroundStyle(.secondary)
+                            Text("点击右上角 + 导入解密后的 ARM64 .ipa")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Text("仓库已自带 DemoUIKitApp.ipa 测试包（由 GitHub Actions 自动编译）")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                    } else {
                         ForEach(storeManager.apps) { app in
-                            appCard(app)
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(app.accentColor.gradient)
+                                        .frame(width: 44, height: 44)
+                                    Image(systemName: app.sfSymbol)
+                                        .foregroundStyle(.white)
+                                        .font(.title3)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name).font(.headline)
+                                    Text(app.subtitle).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button {
+                                    installGuideApp = app
+                                } label: {
+                                    Image(systemName: "plus.app")
+                                        .font(.title3)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture { launch(app) }
+                            .swipeActions {
+                                Button(role: .destructive) {
+                                    storeManager.deleteApp(app)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                 }
-                .padding(16)
             }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("WebStore")
+            .navigationTitle("WebStore IPA")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        showingImport = true
+                        showingImporter = true
                     } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
+                        Image(systemName: "plus.circle.fill").font(.title3)
                     }
                 }
             }
-            .sheet(isPresented: $showingImport) {
-                ImportAppSheet(storeManager: storeManager)
+            .fileImporter(
+                isPresented: $showingImporter,
+                allowedContentTypes: [.data, .zip],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        errorMessage = nil
+                        _ = try storeManager.installIPA(from: url)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                case .failure(let err):
+                    errorMessage = err.localizedDescription
+                }
             }
-            .alert("安装桌面图标", isPresented: Binding(
+            .alert("添加到主屏幕", isPresented: Binding(
                 get: { installGuideApp != nil },
                 set: { if !$0 { installGuideApp = nil } }
             )) {
-                Button("前往 Safari 下载描述文件") {
+                Button("下载桌面图标描述文件") {
                     if let app = installGuideApp {
                         server.startIfNeeded()
-                        let url = server.installProfileURL(for: app)
-                        UIApplication.shared.open(url)
+                        server.keepAliveForProfileDownload()
+                        UIApplication.shared.open(server.installProfileURL(for: app))
                     }
                     installGuideApp = nil
                 }
                 Button("取消", role: .cancel) { installGuideApp = nil }
             } message: {
-                Text("下载完成后，前往系统「设置 → 已下载描述文件」点击安装，即可在桌面生成独立全屏图标，点击直接拉起本地服务运行。")
+                Text("下载后前往「设置 → 已下载描述文件」安装，即可在桌面无限添加独立图标，点击直接以 WASM JIT + 真 UIKit 启动此 IPA。")
             }
         }
     }
 
-    private var statusBanner: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(server.isRunning ? Color.green : Color.orange)
-                .frame(width: 10, height: 10)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(server.isRunning ? "本地运行时已就绪 (127.0.0.1:\(server.port))" : "正在启动本地服务…")
-                    .font(.subheadline.weight(.semibold))
-                Text("COOP/COEP 隔离 · WebKit WASM JIT · 原生 UIKit/SwiftUI 桥接")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
+    private func launch(_ app: WebAppManifest) {
+        guard let bundle = storeManager.loadGuestBundle(for: app.id) else {
+            errorMessage = "无法读取该 IPA 的 Mach-O 解析缓存"
+            return
         }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func appCard(_ app: WebAppManifest) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(app.accentColor.gradient)
-                        .frame(width: 48, height: 48)
-                    Image(systemName: app.sfSymbol)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white)
-                }
-                Spacer()
-                Menu {
-                    Button {
-                        installGuideApp = app
-                    } label: {
-                        Label("添加到主屏幕", systemImage: "plus.app")
-                    }
-                    Button(role: .destructive) {
-                        storeManager.deleteApp(app)
-                    } label: {
-                        Label("卸载应用", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(app.name)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(app.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            HStack {
-                Text(app.mode == .native ? "SwiftUI" : "Hybrid")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(app.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(app.accentColor)
-                Spacer()
-                Button {
-                    installGuideApp = app
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderless)
-            }
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onTapGesture {
-            server.startIfNeeded()
-            activeApp = app
-        }
+        activeSession = IPARuntimeSession(appID: app.id, manifest: app, bundle: bundle, server: server)
     }
 }
